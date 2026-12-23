@@ -6,16 +6,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Tests for the experiment suggest stub.
-
-``/experiments/suggest`` is a reserved endpoint: the suggestion strategy
-(Optuna-backed) lands in a later release, so for now the server replies
-``501 Not Implemented`` with a JSON stub. These tests pin that contract from
-both ends — the endpoint through a real
-:class:`~visdom.server.app.Application` with Tornado's ``AsyncHTTPTestCase``,
-and the ``Visdom.suggest_experiment`` message shape with a mocked transport (no
-server) — so the surface stays stable until the strategy is wired in.
-"""
+"""Tests for the dependency-free experiment suggestion baseline."""
 
 import json
 import os
@@ -27,13 +18,15 @@ import pytest
 import tornado.testing
 
 from visdom import Visdom
+from visdom.data_model.json_store import JSONStore
+from visdom.experiments import ExperimentStore
 from visdom.server.app import Application
 
 pytestmark = pytest.mark.integration
 
 
 class TestSuggestEndpoint(tornado.testing.AsyncHTTPTestCase):
-    """POST /experiments/suggest is a 501 stub with a JSON body."""
+    """POST /experiments/suggest returns a deterministic suggestion."""
 
     def setUp(self):
         self._tmp_dir = tempfile.mkdtemp(prefix="visdom_exp_suggest_api_")
@@ -54,31 +47,87 @@ class TestSuggestEndpoint(tornado.testing.AsyncHTTPTestCase):
             headers={"Content-Type": "application/json"},
         )
 
-    def test_stub_returns_501(self):
-        """The reserved endpoint reports that it is not implemented."""
-        self.assertEqual(self.suggest({}).code, 501)
+    def test_empty_history_has_stable_defaults(self):
+        resp = self.suggest(
+            {
+                "params": {
+                    "lr": [0.0, 1.0],
+                    "optimizer": ["adam", "sgd"],
+                    "amp": [False, True],
+                }
+            }
+        )
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(
+            json.loads(resp.body),
+            {
+                "status": "empty",
+                "suggestion": {"lr": 0.5, "optimizer": "adam", "amp": False},
+                "observations": 0,
+                "considered": 0,
+                "best_experiment": None,
+            },
+        )
 
-    def test_stub_body_is_json_not_implemented(self):
-        """The body is a decodable stub a caller can recognise as such."""
-        body = json.loads(self.suggest({}).body)
-        self.assertEqual(body["status"], "not_implemented")
-        self.assertIsNone(body["suggestion"])
-        self.assertIn("detail", body)
+    def test_missing_params_is_an_empty_search_space(self):
+        reply = json.loads(self.post_raw("").body)
+        self.assertEqual(reply["status"], "empty")
+        self.assertEqual(reply["suggestion"], {})
 
-    def test_params_body_is_accepted_and_ignored(self):
-        """A search space in the body is parsed without error, then ignored."""
-        resp = self.suggest({"eid": "run-a", "params": {"lr": [0.1, 0.01]}})
-        self.assertEqual(resp.code, 501)
-        self.assertIsNone(json.loads(resp.body)["suggestion"])
+    def test_history_uses_best_latest_metric_and_ignores_incomplete_runs(self):
+        store = ExperimentStore(JSONStore(self._tmp_dir))
+        store.log_experiment(
+            "run-a", params={"lr": 0.2, "optimizer": "sgd", "amp": False}
+        )
+        store.log_metric("run-a", "accuracy", 0.5)
+        store.log_experiment(
+            "run-b", params={"lr": 0.8, "optimizer": "adam", "amp": True}
+        )
+        store.log_metric("run-b", "accuracy", 0.9)
+        store.log_experiment("incomplete", params={"lr": 0.1})
+        store.log_metric("incomplete", "accuracy", 1.0)
 
-    def test_missing_body_is_still_the_stub(self):
-        """The body is optional, so no body at all still reaches the stub."""
-        self.assertEqual(self.post_raw("").code, 501)
+        body = {
+            "params": {
+                "lr": [0.0, 1.0],
+                "optimizer": ["adam", "sgd"],
+                "amp": [False, True],
+            }
+        }
+        reply = json.loads(self.suggest(body).body)
+        self.assertEqual(reply["status"], "ok")
+        self.assertEqual(
+            reply["suggestion"], {"lr": 0.8, "optimizer": "adam", "amp": True}
+        )
+        self.assertEqual(reply["observations"], 3)
+        self.assertEqual(reply["considered"], 2)
+        self.assertEqual(reply["best_experiment"], "run-b")
+
+    def test_missing_params_does_not_make_request_fail(self):
+        store = ExperimentStore(JSONStore(self._tmp_dir))
+        store.log_experiment("incomplete", params={"lr": 0.1})
+        reply = json.loads(
+            self.suggest(
+                {
+                    "params": {
+                        "lr": [0.0, 1.0],
+                        "batch": {"type": "categorical", "choices": [16, 32]},
+                    }
+                }
+            ).body
+        )
+        self.assertEqual(reply["status"], "empty")
+        self.assertEqual(reply["suggestion"], {"lr": 0.5, "batch": 16})
+        self.assertEqual(reply["observations"], 1)
 
     def test_malformed_json_is_400(self):
         """A body that is not JSON is the caller's error, not a 500."""
         resp = self.post_raw("{not json")
         self.assertEqual(resp.code, 400)
+
+    def test_invalid_search_space_is_400(self):
+        self.assertEqual(self.suggest({"params": {"lr": [1, 0]}}).code, 400)
+        self.assertEqual(self.suggest({"params": {"lr": []}}).code, 400)
 
     def test_non_object_body_is_400(self):
         """A JSON list or scalar carries no search space to read, so reject it."""
